@@ -80,3 +80,79 @@ assert.equal((await fetchAs(endpoint,'Root',{enabled:false})).status,200);
 assert.equal((await fetchAs('/contests/new','Manager')).status,403);
 assert.equal((await fetchAs('/contest-management?contest=second','Manager')).status,403);
 console.log('PASS: role grant/revoke, account incarnation, all contests, protected staff and organizer, HTTP root-only role settings and isolation.');
+
+// Public, not-yet-started contests: no tasks, metadata, code, or editor
+// access until the clock reaches the start, regardless of normal admin role.
+const outsider=a('Outsider');
+const privateTask={id:'A',title:'PRIVATE_CONTEST_TASK_73',hydroPid:'PRIVATEPID73',statementOverride:'PRIVATE_STATEMENT_73'};
+const upcoming={...contest('upcoming'),published:true,staff:[staff],tasks:[privateTask]};
+call(root,'edit',{data:upcoming,edit:false});
+call(root,'edit',{data:{...contest('other'),staff:[outsider]},edit:false});
+const {id:upcomingDraft}=stu(root,'create',{contest:'upcoming'});
+for(const actor of [null,regular,admin,global,outsider,forged]) {
+ const args={slug:'upcoming',problem:'A',full:true};
+ const view=call(actor,'get',args);
+ assert.deepEqual(view.tasks,[]);
+ assert.equal(view.management,false);
+ assert.equal(view.canReadTasks,false);
+ assert.equal(view.canTrial,false);
+ assert.doesNotMatch(JSON.stringify(view),/PRIVATE_(?:CONTEST_TASK|STATEMENT)|PRIVATEPID/);
+ for(const action of ['task','rank','gate','history','audit','record']) {
+   deny(()=>call(actor,action,args),403);
+   deny(()=>call(actor,action,{...args,trial:true}),403);
+ }
+ if(actor) {
+   deny(()=>call(actor,'edit',{data:upcoming,edit:true}),403);
+   deny(()=>stu(actor,'task-get',{contest:'upcoming',task:'A'}),403);
+   deny(()=>stu(actor,'task-save',{contest:'upcoming',task:'A',title:'bad'}),403);
+   deny(()=>stu(actor,'get',{id:upcomingDraft}),403);
+ }
+}
+call(root,'role-set',{target:global,enabled:true});
+for(const actor of [root,global,staff]) {
+ const view=call(actor,'get',{slug:'upcoming',full:true});
+ assert.equal(view.canReadTasks,true);
+ assert.equal(view.canTrial,true);
+ assert.deepEqual(view.tasks,[privateTask]);
+ assert.equal(call(actor,'gate',{slug:'upcoming',problem:'A',trial:true}).task.hydroPid,privateTask.hydroPid);
+ assert.equal(stu(actor,'task-get',{contest:'upcoming',task:'A'}).task.title,privateTask.title);
+}
+call(root,'role-set',{target:global,enabled:false});
+for(const username of [null,'Regular','Admin','Manager']) {
+ const res=await fetchAs('/contests/upcoming',username);
+ assert.equal(res.status,200);
+ const content=await res.text();
+ assert.doesNotMatch(content,/PRIVATE_(?:CONTEST_TASK|STATEMENT)|PRIVATEPID|href="\/contests\/upcoming\/(?:problems|rank|edit)"/);
+ assert.match(content,/赛题和排行榜将在比赛开始后开放/);
+ for(const p of ['/contests/upcoming/problems','/contests/upcoming/problems/A','/contests/upcoming/rank','/contests/upcoming/audit?problem=A']) {
+   const denied=await fetchAs(p,username);
+   assert.equal(denied.status,403,p);
+   assert.doesNotMatch(await denied.text(),/PRIVATE_(?:CONTEST_TASK|STATEMENT)|PRIVATEPID/);
+ }
+ if(username){
+   for(const p of ['/contests/upcoming/edit','/contest-management?contest=upcoming','/contest-management/contests/upcoming/tasks/A','/contest-management/'+upcomingDraft]) {
+     assert.equal((await fetchAs(p,username)).status,403,p);
+   }
+   for(const lane of ['submissions','trial-submissions']) {
+     const api='/api/contests/upcoming/problems/A/'+lane;
+     assert.equal((await fetchAs(api,username)).status,403);
+     assert.equal((await fetchAs(api,username,{code:'int main(){}',language:'17'})).status,403);
+     assert.equal((await fetchAs(api+'/fake-receipt',username)).status,403);
+   }
+ }
+}
+for(const p of ['/contests/upcoming/problems','/contests/upcoming/problems/A','/contests/upcoming/edit','/contest-management/contests/upcoming/tasks/A']) {
+ const res=await fetchAs(p,'Root');
+ assert.equal(res.status,200,p);
+ assert.match(await res.text(),/PRIVATE_CONTEST_TASK_73/);
+}
+// Simulate reaching the scheduled start without changing any production data.
+store.sql.exec('UPDATE contests SET starts=? WHERE slug=?',Date.now()-1000,'upcoming');
+for(const actor of [null,regular,admin,global,outsider]) {
+ assert.equal(call(actor,'get',{slug:'upcoming',full:true}).canReadTasks,true);
+ assert.equal(call(actor,'get',{slug:'upcoming',full:true}).tasks[0].title,privateTask.title);
+ if(actor)deny(()=>call(actor,'edit',{data:upcoming,edit:true}),403);
+}
+assert.equal(call(root,'get',{slug:'upcoming'}).canTrial,false);
+assert.equal((await fetchAs('/contests/upcoming/problems/A','Regular')).status,200);
+console.log('PASS: published upcoming contest secrecy & pre-start access controls, direct URL/API denial, authorized trial access, automatic opening at start.');
