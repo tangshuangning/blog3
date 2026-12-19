@@ -1,0 +1,25 @@
+[Unit]
+Description=Chegada Blog3 signed Hydro problem workspace
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/root
+EnvironmentFile=/root/hydro-setup/blog3-secrets.env
+Environment=STUDIO_PORT=18764
+Environment=STUDIO_DATA=/var/lib/blog3-studio
+Environment=STUDIO_HYDRO_LOCAL=http://127.0.0.1:8888
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 /opt/blog3-studio/studio_bridge.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+MemoryMax=768M
+TasksMax=96
+
+[Install]
+WantedBy=multi-user.target
