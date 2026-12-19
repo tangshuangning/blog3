@@ -1,3 +1,4 @@
+import { studioSchema, storedStudio } from "./problem-studio.js";
 import { markdownToolbar, markdownDialogs, markdownToolbarScript } from "./markdown-editor.js";
 import { ContestError, contestSchema, statsSchema, storedContest, scheduleJudgeRefresh, refreshPendingJudges, contestPage, contestCss } from "./contests.js";
 
@@ -152,6 +153,7 @@ export class CommunityStore {
     try {
       if (area === 'records') {
         this.initializeRecords();
+        if (action.startsWith('studio-')) return Response.json(storedStudio(this,action.slice(7),args));
         if (action.startsWith('contest-')) {
           const output = storedContest(this, action.slice(8), args);
           if (action === 'contest-attach' || action === 'contest-complete') await scheduleJudgeRefresh(this);
@@ -194,7 +196,7 @@ export class CommunityStore {
   }
 
   initializeRecords() {
-    this.initialize([...recordsSchema, ...contestSchema], () => {
+    this.initialize([...recordsSchema, ...contestSchema, ...studioSchema], () => {
       const columns = this.rows('PRAGMA table_info(contest_attempts)');
       if (!columns.some(column => column.name === 'trial')) {
         this.sql.exec('ALTER TABLE contest_attempts ADD COLUMN trial INTEGER NOT NULL DEFAULT 0');
@@ -984,7 +986,7 @@ function recordScore(value) {
 }
 
 async function renderRecords(env, user, actor, id, rid, page, tools, mine = false) {
-  const problem = id ? tools.problem(id) : null;
+  const problem = id ? await tools.problem(id) : null;
   if (id && !problem?.hydroPid) throw new CommunityError('这道题尚未开放评测。', 404);
   const path = id ? '/problems/' + id + '/records' : '/records';
   const back = id ? `<a href="/problems/${id}">返回题面</a>` : '<a href="/problems">浏览题库</a>';
@@ -997,7 +999,7 @@ async function renderRecords(env, user, actor, id, rid, page, tools, mine = fals
     let codeNote = '';
     if (row.receipt) {
       const settings = tools.hydroSettings(env);
-      const task = tools.problem(row.problem);
+      const task = await tools.problem(row.problem);
       if (settings && task?.hydroPid) {
         try {
           result = await tools.resultFromHydro(settings, { key: row.owner, createdAt: row.accountDate }, task.hydroPid, row.receipt, true);

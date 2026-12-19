@@ -111,14 +111,22 @@ function editContest(store, args) {
   if (!Number.isSafeInteger(data.starts) || !Number.isSafeInteger(data.ends) || data.starts >= data.ends) {
     throw new ContestError('结束时间须晚于开始时间。');
   }
-  if (!data.tasks.length || data.tasks.length > contestTaskLimit ||
+  if ((!data.tasks.length && data.published) || data.tasks.length > contestTaskLimit ||
       data.tasks.some(task => !idFormat.test(task.id) || !hydroFormat.test(task.hydroPid) || !task.title) ||
       new Set(data.tasks.map(task => task.id)).size !== data.tasks.length ||
       new Set(data.tasks.map(task => task.hydroPid.toLowerCase())).size !== data.tasks.length) {
-    throw new ContestError(`请填写 1 至 ${contestTaskLimit} 道题，每道题的编号与 Hydro 题号须唯一。`);
+    throw new ContestError(`公开比赛须包含 1 至 ${contestTaskLimit} 道题；草稿可以无题。题目编号与 Hydro 题号须唯一。`);
   }
   const previous = store.row('SELECT * FROM contests WHERE slug = ?', data.slug);
+  if (previous && data.expectedUpdated !== undefined && data.expectedUpdated !== previous.updated) throw new ContestError('比赛已被其他管理修改，请刷新后重试。',409);
   if (Boolean(previous) !== Boolean(args.edit)) throw new ContestError(previous ? '这个比赛编号已存在。' : '比赛不存在。', previous ? 409 : 404);
+  if (previous) {
+    const old = JSON.parse(previous.tasks);
+    data.tasks = data.tasks.map(task => {
+      const prior = old.find(p=>p.studioDraft && p.id===task.id && p.hydroPid===task.hydroPid);
+      return prior ? {...task,studioDraft:prior.studioDraft,time:prior.time,memory:prior.memory} : task;
+    });
+  }
   const taskList = JSON.stringify(data.tasks);
   if (new TextEncoder().encode(taskList).byteLength > 1_500_000) {
     throw new ContestError('题目列表内容过长，请精简部分题面。',413);
@@ -329,6 +337,7 @@ function tabs(contest, active, actor) {
   const base = path(contest.slug);
   const items = [['home',base,'比赛主页'],['problems',base+'/problems','题目列表'],['rank',base+'/rank','排行榜']];
   if (actor?.root) items.push(['edit',base+'/edit','编辑比赛']);
+  if (contest.management) items.push(['manage','/contest-management?contest='+contest.slug,'比赛管理']);
   return `<nav class="community-tabs" aria-label="比赛导航">${items.map(([section,href,text]) =>
     `<a href="${href}"${section===active ? ' aria-current="page"' : ''}>${text}</a>`).join('')}</nav>`;
 }
@@ -355,15 +364,16 @@ function taskEditor(task = {}) {
   </fieldset>`;
 }
 
-function editPage(contest, user, tools) {
+async function editPage(contest, user, tools) {
   const base = contest ? path(contest.slug) : '/contests/new';
   const starts = contest?.starts ?? Date.now() + 3600000;
   const ends = contest?.ends ?? starts + 7200000;
-  const tasks = contest?.tasks ?? [ {} ];
-  const options = tools.catalog().filter(problem=>problem.hydroPid).map(problem=>`<li>${esc(problem.id)} · ${esc(problem.title)}</li>`).join('');
+  const tasks = contest?.tasks ?? [];
+  const options = (await tools.catalog()).filter(problem=>problem.hydroPid).map(problem=>`<li>${esc(problem.id)} · ${esc(problem.title)}</li>`).join('');
   return titleBlock(contest ? '编辑比赛' : '新建比赛', '<a href="/contests">返回比赛列表</a>') + `
     <form method="post" action="${base}${contest ? '/edit' : ''}" id="contest-editor" class="community-compose">
       <section class="community-card community-compose">
+        ${contest ? `<input type="hidden" name="expectedUpdated" value="${contest.updated}">` : ""}
         <label>比赛编号<input name="slug" required maxlength="40" pattern="[a-z0-9][a-z0-9-]{0,39}" ${contest ? 'readonly' : ''} value="${esc(contest?.slug)}"></label>
         <label>比赛名称<input name="title" required maxlength="100" value="${esc(contest?.title)}"></label>
         <label>组织者用户名<input name="organizer" required maxlength="20" value="${esc(contest?.organizer_name || user.username)}"></label>
@@ -379,7 +389,7 @@ function editPage(contest, user, tools) {
       </section>
       <section class="community-card community-compose">
         <h2>比赛题目</h2>
-        <p>引用题库题目时，填写比赛题号即可。自建题目需填写对应的 Hydro 题号、标题和题面。题目顺序与下方一致。</p>
+        <p>可以先保存空比赛草稿，然后在「比赛管理」中新建并试判赛题。引用主题库题目时填写对应题号。</p>
         <label>${contest ? '追加题目（JSON）' : '导入比赛草稿（JSON）'}<input type="file" id="contest-import" accept=".json,application/json"></label>
         <p id="contest-import-status" role="status" hidden></p>
         <details><summary>可引用的站内题目</summary><ul>${options}</ul></details>
@@ -480,10 +490,10 @@ async function readContestEdit(request, user, actor, slug, tools) {
   if (ids.length > contestTaskLimit || [pids,titles,statements].some(values=>values.length!==ids.length)) {
     throw new ContestError(`题目列表格式无效，最多 ${contestTaskLimit} 道题。`);
   }
-  const tasks = ids.map((value,index) => {
+  const tasks = await Promise.all(ids.map(async (value,index) => {
     const rawId = value.trim();
     const id = /^[a-z]$/.test(rawId) ? rawId : rawId.toUpperCase();
-    const catalog = tools.problem(id);
+    const catalog = await tools.problem(id);
     const hydroPid = pids[index].trim() || catalog?.hydroPid;
     const title = titles[index].trim() || catalog?.title;
     const statementOverride = statements[index].trim();
@@ -492,11 +502,12 @@ async function readContestEdit(request, user, actor, slug, tools) {
       throw new ContestError('请检查题目 ' + (id || index+1) + ' 的 Hydro 题号、标题和题面。');
     }
     return { id,hydroPid,title,statementOverride };
-  });
+  }));
   const description = form.get('description') || '';
   if (description.length>20000) throw new ContestError('比赛介绍过长。');
   const data = { slug:slug || (form.get('slug')||'').trim(),title:(form.get('title')||'').trim(),organizer,staff,tasks,description,
-    starts:fromInput(form.get('starts')),ends:fromInput(form.get('ends')),published:form.get('published')==='1' };
+    starts:fromInput(form.get('starts')),ends:fromInput(form.get('ends')),published:form.get('published')==='1',
+    ...(form.has('expectedUpdated')?{expectedUpdated:Number(form.get('expectedUpdated'))}:{}) };
   await tools.store('edit',{actor,data,edit:Boolean(slug)});
   return tools.redirect(path(data.slug));
 }
@@ -552,7 +563,7 @@ export async function contestPage(request,user,actor,tools) {
   if (route === '/contests') {
     if (request.method!=='GET') throw new ContestError('不支持此操作。',405);
     const { rows, more } = await tools.store('list',{actor,page});
-    return tools.page(user,'比赛',titleBlock('比赛', actor?.root ? '<a class="community-button" href="/contests/new">新建比赛</a>' : '')+
+    return tools.page(user,'比赛',titleBlock('比赛', (actor ? '<a class="community-button community-button-quiet" href="/contest-management">比赛管理</a> ' : '') + (actor?.root ? '<a class="community-button" href="/contests/new">新建比赛</a>' : ''))+
       `<section class="community-card community-topic-list">${rows.map(contest=>`<article class="community-topic"><div>
       <a class="community-topic-title" href="${path(contest.slug)}">${esc(contest.title)}</a>
       <div class="community-byline">${esc(contest.organizer_name)} · ${displayDate(contest.starts)}</div></div>
@@ -562,7 +573,7 @@ export async function contestPage(request,user,actor,tools) {
     if (!actor) return tools.redirect('/login');
     rootOnly(actor);
     if (request.method==='POST') return readContestEdit(request,user,actor,null,tools);
-    return tools.page(user,'新建比赛',editPage(null,user,tools));
+    return tools.page(user,'新建比赛',await editPage(null,user,tools));
   }
   const match = /^\/contests\/([a-z0-9-]+)(?:\/(.*))?$/.exec(route);
   if (!match) throw new ContestError('页面不存在。',404);
@@ -581,7 +592,7 @@ export async function contestPage(request,user,actor,tools) {
   const base = path(slug);
   if (section==='edit') {
     rootOnly(actor);
-    return tools.page(user,'编辑比赛',tabs(contest,'edit',actor)+editPage(contest,user,tools));
+    return tools.page(user,'编辑比赛',tabs(contest,'edit',actor)+await editPage(contest,user,tools));
   }
   if (section==='home') {
     const description = contest.description ? tools.renderArticle(tools.parseArticle(contest.description)) : '<p>暂无比赛介绍。</p>';
@@ -621,9 +632,9 @@ export async function contestPage(request,user,actor,tools) {
   if (!contest.canReadTasks) throw new ContestError('比赛尚未开始。',403);
   if (detail[2]) return tools.page(user,'比赛提交详情',await showAttempt(contest,detail[1],detail[2],actor,tools));
   const task = getTask(contest,detail[1]);
-  const catalog = tools.problem(task.id);
+  const catalog = await tools.problem(task.id);
   const problem = { id:task.id,title:task.title,hydroPid:task.hydroPid,level:'比赛题目',
-    statement:task.statementOverride || catalog?.statement || '',samples:task.statementOverride ? [] : catalog?.samples || [] };
+    statement:task.statementOverride || catalog?.statement || '',samples:task.statementOverride ? [] : catalog?.samples || [],time:task.time || catalog?.time,memory:task.memory || catalog?.memory };
   const trial = contest.canTrial;
   const canSubmit = trial || (contest.member && contest.published && Date.now()>=contest.starts && Date.now()<contest.ends);
   return tools.html(tools.problemPage(problem,user,Boolean(canSubmit && tools.hydroSettings()),{
