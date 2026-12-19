@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {storedStudio,studioSchema,studioRoute} from '../src/problem-studio.js';
+import {contestSchema,storedContest,ContestError} from '../src/contests.js';
+import {CommunityStore} from '../src/community.js';
+import vm from 'node:vm';
+const db=new DatabaseSync(':memory:');
+db.exec('CREATE TABLE records(rid TEXT PRIMARY KEY,owner TEXT,account_date TEXT,at INTEGER)');
+for(const s of [...contestSchema,...studioSchema])db.exec(s);
+const sql={exec(q,...params){const st=db.prepare(q);const rows=st.columns().length?st.all(...params): (st.run(...params),[]);return {toArray:()=>rows};}};
+const store={sql,rows(q,...p){return sql.exec(q,...p).toArray()},row(q,...p){return this.rows(q,...p)[0]},ctx:{storage:{transactionSync(fn){db.exec('BEGIN');try{const x=fn();db.exec('COMMIT');return x}catch(e){db.exec('ROLLBACK');throw e}}}}};
+const root={id:'["root","1"]',name:'root',root:true,admin:true};
+const staff={id:'["staff","2"]',name:'staff',root:false,admin:false};
+const normal={id:'["user","3"]',name:'user',root:false,admin:false};
+const admin={...normal,admin:true};
+const now=Date.now();
+const contest={slug:'test',title:'Test',description:'',tasks:[],organizer:root,staff:[staff],starts:now+50000,ends:now+100000,published:false};
+storedContest(store,'edit',{actor:root,data:contest,edit:false});
+const call=(actor,action,args={})=>storedStudio(store,action,{actor,...args});
+const denied=(fn,status)=>assert.throws(fn,e=>e instanceof ContestError&&e.status===status);
+denied(()=>call(normal,'create',{contest:'test'}),403);
+denied(()=>call(admin,'create',{contest:'test'}),403);
+denied(()=>call(staff,'create'),403);
+assert.equal(call(normal,'list').canManage,false);
+assert.equal(call(staff,'list').contests.length,1);
+assert.equal(call(root,'bank-list').length,0);
+const {id}=call(staff,'create',{contest:'test'});
+denied(()=>call(normal,'get',{id}),403);
+const orig=call(staff,'get',{id});
+assert.equal(orig.rev,1);
+const data={...orig.data,title:'<test>',statement:'## 描述\n给定 $a+b$。',standard:'#include<bits/stdc++.h>\nint main(){}',cases:[{input:'1.in',output:'1.out',score:20,group:1},{input:'2.in',output:'2.out',score:80,group:1}]};
+const saved=call(staff,'save',{id,rev:1,data});
+assert.equal(saved.rev,2);
+denied(()=>call(staff,'save',{id,rev:1,data}),409);
+denied(()=>call(staff,'save',{id,rev:2,data:{...data,cases:[{input:'../x.in',output:'x.out',score:100,group:0}]}}),400);
+denied(()=>call(staff,'attach',{id,rev:2}),409);
+const {prepared}=call(staff,'prepare',{id,rev:2,hash:'a'.repeat(64)});
+denied(()=>call(staff,'tested',{id,rev:2,pid:prepared.pid,status:2,score:90}),409);
+call(staff,'tested',{id,rev:2,pid:prepared.pid,status:1,score:100});
+assert.deepEqual(call(staff,'attach',{id,rev:2}),{task:'A'});
+assert.deepEqual(call(staff,'attach',{id,rev:2}),{task:'A'});
+denied(()=>call(staff,'save',{id,rev:2,data}),409);
+denied(()=>call(staff,'publish',{id,rev:2}),409);
+assert.equal(call(root,'bank-list').length,0);
+assert.equal(storedContest(store,'get',{slug:'test',actor:staff,full:true}).tasks[0].hydroPid,prepared.pid);
+denied(()=>storedContest(store,'get',{slug:'test',actor:normal}),404);
+assert.equal(call(staff,'task-get',{contest:'test',task:'A'}).task.title,'<test>');
+const updated=call(staff,'task-get',{contest:'test',task:'A'}).updated;
+denied(()=>call(normal,'task-save',{contest:'test',task:'A',updated,title:'x',statement:'x'}),403);
+call(staff,'task-save',{contest:'test',task:'A',updated,title:'new title',statement:'new statement'});
+assert.equal(call(staff,'task-get',{contest:'test',task:'A'}).task.title,'new title');
+db.prepare('UPDATE contests SET published=1,starts=?,ends=? WHERE slug=?').run(now-1000,now-1,'test');
+assert.deepEqual(call(staff,'publish',{id,rev:2}),{id:'P1002'});
+assert.deepEqual(call(staff,'publish',{id,rev:2}),{id:'P1002'});
+const publicProblem=call(null,'bank-get',{id:'P1002'});
+assert.equal(publicProblem.hydroPid,prepared.pid);
+assert.equal(publicProblem.statement,data.statement);
+assert.equal(publicProblem.standard,undefined);
+assert.equal(publicProblem.cases,undefined);
+assert.equal(publicProblem.time,1000);
+assert.equal(call(null,'bank-list').length,1);
+const independent=call(root,'create');
+const d=call(root,'get',{id:independent.id});
+denied(()=>call(staff,'get',{id:d.id}),403);
+denied(()=>call(root,'prepare',{id:d.id,rev:1,hash:'a'.repeat(64)}),400);
+assert.equal(call(root,'invalidate',{id:d.id,rev:1}).rev,2);
+// Exercise HTTP route with stub durable storage; parse every inline script.
+const env={COMMUNITY_STORE:{idFromName:x=>x,get:()=>({async fetch(url,req){try{return Response.json(storedStudio(store,url.split('studio-')[1],JSON.parse(req.body)))}catch(e){return Response.json({error:e.message},{status:e.status||500})}}})}};
+const tools={html:(body)=>new Response(body),layout:({body})=>body,redirect:u=>new Response('',{status:302,headers:{Location:u}}),json:Response.json,hydroSettings:()=>null,readJson:r=>r.json(),enforceRate:()=>{}};
+for(const url of ['https://site/contest-management','https://site/contest-management?contest=test','https://site/contest-management/'+d.id,'https://site/contest-management/contests/test/tasks/A']){
+ const res=await studioRoute(new Request(url),env,{username:'root'},root,tools);assert.equal(res.status,200);
+ const html=await res.text();assert.ok(html.includes('studio'));
+ for(const script of html.matchAll(/<script(?: [^>]*)?>([\s\S]*?)<\/script>/g)){if(script[0].startsWith('<script id="st-init"'))continue;new vm.Script(script[1]);}
+}
+assert.equal((await studioRoute(new Request('https://site/contest-management'),env,null,null,tools)).status,302);
+await assert.rejects(studioRoute(new Request('https://site/api/studio/'+d.id+'/files'),env,{username:'user'},normal,tools), e=>e.status===403);
+console.log('PASS: contest draft, ACL, stale version, scoring, import gate, attachment, embargo, publication, public whitelist, HTML scripts and direct API access.');
+// Real Worker integration: old and new public problems use the same render path.
+const {default:worker}=await import('../src/index.js');
+env.POSTS={get:async()=>null};
+for (const [path,expected] of [['/problems','P1002'],['/problems/P1002','1000 ms / 256 MiB'],['/problems/P1001','A+B Problem']]) {
+  const r=await worker.fetch(new Request('https://site'+path),env);
+  assert.equal(r.status,200,path);assert.ok((await r.text()).includes(expected),path);
+}
+assert.equal((await worker.fetch(new Request('https://site/problems/P1999'),env)).status,404);
+assert.equal((await worker.fetch(new Request('https://site/api/problems/P1002/submissions',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}),env)).status,401);
+console.log('PASS: real Worker routes, original A+B preserved, new published problem displayed and anonymous submission rejected.');
