@@ -197,7 +197,7 @@ def job_status(id,pid):
 def do_import(id,pid,archive,job):
     try:
         # Fixed argv; never interpret uploaded filenames as shell commands.
-        out=subprocess.run([HYDRO,'cli','problem','import',DOMAIN,str(archive)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=480,check=False)
+        out=subprocess.run([HYDRO,'cli','problem','import',DOMAIN,str(archive),json.dumps({'operator':2,'hidden':True})],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=480,check=False)
         atomic_write(job.with_suffix('.log'),out.stdout[-65536:])
         if out.returncode!=0 or not hydro_exists(pid):
             write_json(job,{'state':'failed','error':'Hydro 导入未通过隐藏题目校验。请站主检查服务日志。'})
