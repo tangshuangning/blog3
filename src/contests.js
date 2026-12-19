@@ -365,7 +365,8 @@ function titleBlock(title, actions = '') {
 }
 function tabs(contest, active, actor) {
   const base = path(contest.slug);
-  const items = [['home',base,'比赛主页'],['problems',base+'/problems','题目列表'],['rank',base+'/rank','排行榜']];
+  const items = [['home',base,'比赛主页']];
+  if (contest.canReadTasks) items.push(['problems',base+'/problems','题目列表'],['rank',base+'/rank','排行榜']);
   if (allContests(actor)) items.push(['edit',base+'/edit','编辑比赛']);
   if (contest.management) items.push(['manage','/contest-management?contest='+contest.slug,'比赛管理']);
   return `<nav class="community-tabs" aria-label="比赛导航">${items.map(([section,href,text]) =>
@@ -635,19 +636,20 @@ export async function contestPage(request,user,actor,tools) {
         <p>组织者 ${memberLink(contest.organizer_name)}</p>
         <p>北京时间 ${displayDate(contest.starts)} 至 ${displayDate(contest.ends)}</p>
         <p>排行榜按各题最高分求和，同分并列。</p>
+        ${contest.canReadTasks ? '' : '<p>赛题和排行榜将在比赛开始后开放。</p>'}
         <section class="prose">${description}</section></div>`,true);
   }
   const head = titleBlock(contest.title,'<a href="/contests">全部比赛</a>');
   if (section==='problems') {
+    if (!contest.canReadTasks) throw new ContestError('比赛尚未开始，只有本场比赛管理可以查看赛题。',403);
     return tools.page(user,'比赛题目',head+tabs(contest,'problems',actor)+`
-      <section class="community-card community-topic-list">${contest.canReadTasks ? contest.tasks.map((task,index)=>
-        `<article class="community-topic"><a class="community-topic-title" href="${base}/problems/${task.id}">${contestLabels[index]}. ${esc(task.title)}</a></article>`).join('') :
-        '<p>比赛开始后可查看题目。</p>'}</section>`);
+      <section class="community-card community-topic-list">${contest.tasks.map((task,index)=>
+        `<article class="community-topic"><a class="community-topic-title" href="${base}/problems/${task.id}">${contestLabels[index]}. ${esc(task.title)}</a></article>`).join('')}</section>`);
   }
   if (section==='rank') {
-    const result = contest.canReadTasks ? await tools.store('rank',{slug,actor,page}) : null;
-    return tools.page(user,'排行榜',head+tabs(contest,'rank',actor)+(result ? rankTable(result,contest)+paged(base+'/rank',page,result.more) :
-      '<div class="community-card">比赛开始后开放排行榜。</div>'));
+    if (!contest.canReadTasks) throw new ContestError('比赛开始后开放排行榜。',403);
+    const result = await tools.store('rank',{slug,actor,page});
+    return tools.page(user,'排行榜',head+tabs(contest,'rank',actor)+rankTable(result,contest)+paged(base+'/rank',page,result.more));
   }
   if (section==='audit') {
     const problem = url.searchParams.get('problem') || '';

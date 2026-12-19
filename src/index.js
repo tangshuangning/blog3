@@ -1999,16 +1999,18 @@ async function contestJudgeRoute(request,env,user,url) {
     return json(await callContestStore(env,"history",{ ...args,page:url.searchParams.get("cursor") }));
   }
   if (request.method !== "GET" && (request.method !== "POST" || receipt)) return text3("不支持此操作。",405);
+  const isSubmit = request.method === "POST";
+  const body = isSubmit ? await readJson(request,MAX_SOURCE_LENGTH*6+32) : null;
+  const access = await callContestStore(env,isSubmit?"gate":"task",args);
   const settings = hydroSettings(env);
   if (!settings) return text3("评测服务尚未配置。",503);
   const purpose = contestPurpose(slug,problem,trial);
-  if (request.method === "POST") {
-    const body = await readJson(request,MAX_SOURCE_LENGTH*6+32);
+  if (isSubmit) {
     const code = stringField(body.code,MAX_SOURCE_LENGTH,"源代码",false);
     if (!code.trim()) return text3("请填写源代码。",400);
     const language = judgeLanguage(settings,body.language);
     if (!language) return text3("请选择可用的 C++ 版本。",400);
-    const { task, at } = await callContestStore(env,"gate",args);
+    const { task, at } = access;
     await enforceRate(request,env,"judge-submit",6,user);
     const submitted = await submitToHydro(settings,user,task.hydroPid,code,language,purpose);
     const row = { ...communityRecord(user,problem,submitted,{language:cppLabel(settings,language)}),at };
@@ -2021,7 +2023,7 @@ async function contestJudgeRoute(request,env,user,url) {
     return json({receipt:submitted},201);
   }
   await enforceRate(request,env,"judge-result",45,user);
-  const { task } = await callContestStore(env,"task",args);
+  const { task } = access;
   const result = await resultFromHydro(settings,user,task.hydroPid,receipt,false,purpose);
   if (!result) return text3("找不到这次比赛提交。",404);
   const row = communityRecord(user,problem,receipt,result);
