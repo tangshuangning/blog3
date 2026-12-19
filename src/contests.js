@@ -20,6 +20,9 @@ export const contestSchema = [
     contest TEXT NOT NULL, actor TEXT NOT NULL, name TEXT NOT NULL,
     PRIMARY KEY(contest, actor)
   )`,
+  `CREATE TABLE IF NOT EXISTS global_contest_managers (
+    actor TEXT PRIMARY KEY, name TEXT NOT NULL, granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL, granted_by_name TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS contest_attempts (
     rid TEXT PRIMARY KEY, contest TEXT NOT NULL, actor TEXT NOT NULL, problem TEXT NOT NULL,
     trial INTEGER NOT NULL DEFAULT 0
@@ -58,11 +61,18 @@ export function contestPurpose(slug, id, trial = false) {
 
 function path(slug) { return '/contests/' + slug; }
 function account(row) { return JSON.stringify([row.owner, row.account_date]); }
-function manager(contest, actor) {
-  return Boolean(actor && (actor.root || contest.organizer === actor.id || contest.staff.some(member => member.actor === actor.id)));
+// Resolve permissions in the durable database, never from browser-supplied flags.
+export function contestActor(store, actor) {
+  if (!actor) return null;
+  const grant=actor.root?null:store.row('SELECT granted_by,granted_by_name FROM global_contest_managers WHERE actor=?',actor.id);
+  return {...actor, contestAdmin:Boolean(actor.root || grant), grantor:grant?{id:grant.granted_by,name:grant.granted_by_name}:null};
 }
-function rootOnly(actor) {
-  if (!actor?.root) throw new ContestError('只有站主可以管理比赛。', actor ? 403 : 401);
+function allContests(actor) { return Boolean(actor?.root || actor?.contestAdmin); }
+function manager(contest, actor) {
+  return Boolean(actor && (allContests(actor) || contest.organizer === actor.id || contest.staff.some(member => member.actor === actor.id)));
+}
+function contestAdminOnly(actor) {
+  if (!allContests(actor)) throw new ContestError('只有站主或全站比赛管理员可以编辑比赛。', actor ? 403 : 401);
 }
 function mustManager(contest, actor) {
   if (!manager(contest, actor)) throw new ContestError('只有站主和本场指定的比赛管理可以访问。', actor ? 403 : 401);
@@ -103,8 +113,17 @@ function noipExtension(previous, before, after, now) {
 }
 
 function editContest(store, args) {
-  rootOnly(args.actor);
-  const data = args.data;
+  contestAdminOnly(args.actor);
+  const data = {...args.data};
+  const previous = store.row('SELECT * FROM contests WHERE slug = ?', data.slug);
+  if (!args.actor.root) {
+    // Only the site owner can assign organizers/staff. A globally authorized
+    // creator uses the granting site owner so revocation cannot leave a new
+    // contest-specific privilege behind.
+    data.organizer = previous ? {id:previous.organizer,name:previous.organizer_name} :
+      args.actor.grantor;
+    delete data.staff;
+  }
   if (!slugFormat.test(data.slug) || !data.title || data.title.length > 100 || !data.organizer || !Array.isArray(data.tasks)) {
     throw new ContestError('比赛名称、编号或组织者无效。');
   }
@@ -117,7 +136,6 @@ function editContest(store, args) {
       new Set(data.tasks.map(task => task.hydroPid.toLowerCase())).size !== data.tasks.length) {
     throw new ContestError(`公开比赛须包含 1 至 ${contestTaskLimit} 道题；草稿可以无题。题目编号与 Hydro 题号须唯一。`);
   }
-  const previous = store.row('SELECT * FROM contests WHERE slug = ?', data.slug);
   if (previous && data.expectedUpdated !== undefined && data.expectedUpdated !== previous.updated) throw new ContestError('比赛已被其他管理修改，请刷新后重试。',409);
   if (Boolean(previous) !== Boolean(args.edit)) throw new ContestError(previous ? '这个比赛编号已存在。' : '比赛不存在。', previous ? 409 : 404);
   if (previous) {
@@ -182,12 +200,24 @@ function scoreRows(store, contest, page) {
 }
 
 export function storedContest(store, action, args) {
-  const { actor } = args;
+  const actor = contestActor(store,args.actor);
+  args = {...args,actor};
+  if (action === 'role-status') return {enabled:allContests(actor)};
+  if (action === 'role-list' || action === 'role-set') {
+    if (!actor?.root) throw new ContestError('只有站主可以设置全站比赛管理员。',actor?403:401);
+    if (action === 'role-list') return {ids:store.rows('SELECT actor FROM global_contest_managers').map(row=>row.actor)};
+    const target=args.target;
+    if (!target || typeof target.id!=='string' || target.id.length>300 || typeof target.name!=='string' ||
+        target.name.length>20 || typeof args.enabled!=='boolean') throw new ContestError('权限参数无效。');
+    if (args.enabled) store.sql.exec('INSERT OR IGNORE INTO global_contest_managers(actor,name,granted_at,granted_by,granted_by_name) VALUES(?,?,?,?,?)',target.id,target.name,Date.now(),actor.id,actor.name);
+    else store.sql.exec('DELETE FROM global_contest_managers WHERE actor=?',target.id);
+    return {enabled:args.enabled};
+  }
   if (action === 'list') {
     return pageRows(store,`SELECT slug,title,organizer_name,starts,ends,published FROM contests c
       WHERE published=1 OR organizer=? OR ?=1 OR EXISTS(
         SELECT 1 FROM contest_staff s WHERE s.contest=c.slug AND s.actor=?
-      ) ORDER BY starts DESC,slug`, [actor?.id ?? '', Number(Boolean(actor?.root)), actor?.id ?? ''], args.page);
+      ) ORDER BY starts DESC,slug`, [actor?.id ?? '', Number(allContests(actor)), actor?.id ?? ''], args.page);
   }
   if (action === 'edit') return editContest(store, args);
   const contest = getContest(store, args.slug, actor);
@@ -336,7 +366,7 @@ function titleBlock(title, actions = '') {
 function tabs(contest, active, actor) {
   const base = path(contest.slug);
   const items = [['home',base,'比赛主页'],['problems',base+'/problems','题目列表'],['rank',base+'/rank','排行榜']];
-  if (actor?.root) items.push(['edit',base+'/edit','编辑比赛']);
+  if (allContests(actor)) items.push(['edit',base+'/edit','编辑比赛']);
   if (contest.management) items.push(['manage','/contest-management?contest='+contest.slug,'比赛管理']);
   return `<nav class="community-tabs" aria-label="比赛导航">${items.map(([section,href,text]) =>
     `<a href="${href}"${section===active ? ' aria-current="page"' : ''}>${text}</a>`).join('')}</nav>`;
@@ -364,7 +394,7 @@ function taskEditor(task = {}) {
   </fieldset>`;
 }
 
-async function editPage(contest, user, tools) {
+async function editPage(contest, user, tools, actor) {
   const base = contest ? path(contest.slug) : '/contests/new';
   const starts = contest?.starts ?? Date.now() + 3600000;
   const ends = contest?.ends ?? starts + 7200000;
@@ -376,10 +406,10 @@ async function editPage(contest, user, tools) {
         ${contest ? `<input type="hidden" name="expectedUpdated" value="${contest.updated}">` : ""}
         <label>比赛编号<input name="slug" required maxlength="40" pattern="[a-z0-9][a-z0-9-]{0,39}" ${contest ? 'readonly' : ''} value="${esc(contest?.slug)}"></label>
         <label>比赛名称<input name="title" required maxlength="100" value="${esc(contest?.title)}"></label>
-        <label>组织者用户名<input name="organizer" required maxlength="20" value="${esc(contest?.organizer_name || user.username)}"></label>
+        ${actor.root?`<label>组织者用户名<input name="organizer" required maxlength="20" value="${esc(contest?.organizer_name || user.username)}"></label>
         <label>其他比赛管理用户名<input name="staff" maxlength="300" value="${esc(contest?.staff.map(member => member.name).join('、'))}"
           placeholder="可留空，多人用逗号或空格分隔"></label>
-        <p>站主、组织者和这里指定的比赛管理可以赛前看题并试判。</p>
+        <p>站主、全站比赛管理员、组织者和指定比赛管理可以赛前看题并试判。</p>`:`<p>组织者：${esc(contest?.organizer_name || '授权站主')}（只有站主可以修改组织者和指定比赛管理）</p>`}
         <div class="contest-form-times">
           <label>开始时间（北京时间）<input type="datetime-local" name="starts" required value="${localInput(starts)}"></label>
           <label>结束时间（北京时间）<input type="datetime-local" name="ends" required value="${localInput(ends)}"></label>
@@ -474,11 +504,11 @@ async function editPage(contest, user, tools) {
 }
 
 async function readContestEdit(request, user, actor, slug, tools) {
-  rootOnly(actor);
+  contestAdminOnly(actor);
   const form = await tools.readForm(request,3_000_000);
-  const organizer = await tools.targetAccount(form.get('organizer')?.trim() || user.username);
+  const organizer = actor.root?await tools.targetAccount(form.get('organizer')?.trim() || user.username):{id:actor.id,name:actor.name};
   let staff;
-  if (form.has('staff')) {
+  if (actor.root && form.has('staff')) {
     const names = [...new Set(form.get('staff').split(/[\s,，、]+/).filter(Boolean))];
     if (names.length > 12) throw new ContestError('最多指定 12 名其他比赛管理。');
     staff = await Promise.all(names.map(name => tools.targetAccount(name)));
@@ -563,7 +593,7 @@ export async function contestPage(request,user,actor,tools) {
   if (route === '/contests') {
     if (request.method!=='GET') throw new ContestError('不支持此操作。',405);
     const { rows, more } = await tools.store('list',{actor,page});
-    return tools.page(user,'比赛',titleBlock('比赛', (actor ? '<a class="community-button community-button-quiet" href="/contest-management">比赛管理</a> ' : '') + (actor?.root ? '<a class="community-button" href="/contests/new">新建比赛</a>' : ''))+
+    return tools.page(user,'比赛',titleBlock('比赛', (actor ? '<a class="community-button community-button-quiet" href="/contest-management">比赛管理</a> ' : '') + (allContests(actor) ? '<a class="community-button" href="/contests/new">新建比赛</a>' : ''))+
       `<section class="community-card community-topic-list">${rows.map(contest=>`<article class="community-topic"><div>
       <a class="community-topic-title" href="${path(contest.slug)}">${esc(contest.title)}</a>
       <div class="community-byline">${esc(contest.organizer_name)} · ${displayDate(contest.starts)}</div></div>
@@ -571,9 +601,9 @@ export async function contestPage(request,user,actor,tools) {
   }
   if (route === '/contests/new') {
     if (!actor) return tools.redirect('/login');
-    rootOnly(actor);
+    contestAdminOnly(actor);
     if (request.method==='POST') return readContestEdit(request,user,actor,null,tools);
-    return tools.page(user,'新建比赛',await editPage(null,user,tools));
+    return tools.page(user,'新建比赛',await editPage(null,user,tools,actor));
   }
   const match = /^\/contests\/([a-z0-9-]+)(?:\/(.*))?$/.exec(route);
   if (!match) throw new ContestError('页面不存在。',404);
@@ -591,8 +621,8 @@ export async function contestPage(request,user,actor,tools) {
   const contest = await tools.store('get',{slug,actor,full:section==='edit' || /^problems\/[^/]+$/.test(section)});
   const base = path(slug);
   if (section==='edit') {
-    rootOnly(actor);
-    return tools.page(user,'编辑比赛',tabs(contest,'edit',actor)+await editPage(contest,user,tools));
+    contestAdminOnly(actor);
+    return tools.page(user,'编辑比赛',tabs(contest,'edit',actor)+await editPage(contest,user,tools,actor));
   }
   if (section==='home') {
     const description = contest.description ? tools.renderArticle(tools.parseArticle(contest.description)) : '<p>暂无比赛介绍。</p>';

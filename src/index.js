@@ -1678,7 +1678,11 @@ function notFoundPage(user){const body=`<section class="not-found">
         location.href = ${JSON.stringify(next)};
       });
     });
-  <\/script>`;return layout({title:"\u767B\u5F55",body,active:"login"})}async function adminUsersPage(users,query,currentUser,env){const accounts=new Map(users.map(user=>[user.username,publicAccount(env,user._rawKey||user.username,user)]));await addAdminTags(env,accounts.values());const rows=users.length?users.map(u=>{const key=u._rawKey||u.username;const isRoot=isAdminUsername(env,u.username);const isAdmin=accounts.get(u.username).role==="admin";const isSelf=key===currentUser.key||key===currentUser.username;const actionKey=escapeHtml2(encodeURIComponent(key));let roleAction;if(isRoot){roleAction=`<span class="admin-self-note">\uFF08\u73AF\u5883\u53D8\u91CF\u6839\u7BA1\u7406\u5458\uFF0C\u9762\u677F\u65E0\u6CD5\u4FEE\u6539\u89D2\u8272\uFF09</span>`}else if(isSelf){roleAction=`<span class="admin-self-note">\uFF08\u4F60\u81EA\u5DF1\uFF09</span>`}else{roleAction=`<button type="button" class="btn btn-sm ${u.role==="admin"?"btn-delete":"btn-edit"}" data-user="${actionKey}" onclick="toggleRole(this.dataset.user, '${u.role==="admin"?"user":"admin"}', this)">${u.role==="admin"?"\u53D6\u6D88\u7BA1\u7406\u5458":"\u8BBE\u4E3A\u7BA1\u7406\u5458"}</button>`}const deleteAction=isSelf?"":`<button type="button" class="btn btn-sm btn-delete" data-user="${actionKey}" onclick="deleteAccount(this.dataset.user, this)">\u{1F5D1} \u5220\u9664\u8D26\u53F7</button>`;const tagAction=isAdmin?`<form class="admin-tag-form" data-user="${actionKey}">
+  <\/script>`;return layout({title:"\u767B\u5F55",body,active:"login"})}async function adminUsersPage(users,query,currentUser,env){
+  const globalManagers=new Set((await callContestStore(env,"role-list",{actor:identity(currentUser)})).ids);
+  const accounts=new Map(users.map(user=>[user.username,publicAccount(env,user._rawKey||user.username,user)]));await addAdminTags(env,accounts.values());const rows=users.length?users.map(u=>{const key=u._rawKey||u.username;const isRoot=isAdminUsername(env,u.username);const isAdmin=accounts.get(u.username).role==="admin";const isSelf=key===currentUser.key||key===currentUser.username;const actionKey=escapeHtml2(encodeURIComponent(key));let roleAction;if(isRoot){roleAction=`<span class="admin-self-note">\uFF08\u73AF\u5883\u53D8\u91CF\u6839\u7BA1\u7406\u5458\uFF0C\u9762\u677F\u65E0\u6CD5\u4FEE\u6539\u89D2\u8272\uFF09</span>`}else if(isSelf){roleAction=`<span class="admin-self-note">\uFF08\u4F60\u81EA\u5DF1\uFF09</span>`}else{roleAction=`<button type="button" class="btn btn-sm ${u.role==="admin"?"btn-delete":"btn-edit"}" data-user="${actionKey}" onclick="toggleRole(this.dataset.user, '${u.role==="admin"?"user":"admin"}', this)">${u.role==="admin"?"\u53D6\u6D88\u7BA1\u7406\u5458":"\u8BBE\u4E3A\u7BA1\u7406\u5458"}</button>`}const isContestAdmin=globalManagers.has(identity({key,createdAt:u.createdAt,username:u.username}).id);
+  const contestRoleAction=isRoot?'<span class="admin-self-note">拥有全部比赛权限</span>':`<button type="button" class="btn btn-sm ${isContestAdmin?"btn-delete":"btn-edit"}" data-user="${actionKey}" onclick="toggleContestRole(this.dataset.user, ${!isContestAdmin}, this)">${isContestAdmin?"收回全站比赛管理":"设为全站比赛管理员"}</button>`;
+  const deleteAction=isSelf?"":`<button type="button" class="btn btn-sm btn-delete" data-user="${actionKey}" onclick="deleteAccount(this.dataset.user, this)">\u{1F5D1} \u5220\u9664\u8D26\u53F7</button>`;const tagAction=isAdmin?`<form class="admin-tag-form" data-user="${actionKey}">
           <input name="tag" type="text" value="${escapeHtml2(accounts.get(u.username).adminTag||"")}"
                  placeholder="${DEFAULT_ADMIN_TAG}" maxlength="${ADMIN_TAG_MAX}"
                  aria-label="\u4FEE\u6539 ${escapeHtml2(u.username)} \u7684\u7BA1\u7406\u5458\u6807\u7B7E" />
@@ -1692,6 +1696,7 @@ function notFoundPage(user){const body=`<section class="not-found">
         ${isAdmin?"":'<span class="admin-role-badge admin-role-user">\u666E\u901A\u7528\u6237</span>'}
         ${tagAction}
         ${roleAction}
+        ${contestRoleAction}
         ${deleteAction}
       </div>`}).join(""):`<p class="comment-empty">\u6CA1\u6709\u5339\u914D\u7684\u8D26\u53F7\u3002</p>`;const body=`
   <section class="admin-users-section">
@@ -1731,6 +1736,14 @@ function notFoundPage(user){const body=`<section class="not-found">
           body: JSON.stringify({ role: newRole }),
         });
         if (!res.ok) throw Error(await res.text() || '\u64CD\u4F5C\u5931\u8D25\u3002');
+        location.reload();
+      });
+    }
+    async function toggleContestRole(username, enabled, button) {
+      if (!confirm((enabled?'授予':'收回') + '「' + decodeURIComponent(username) + '」全站比赛管理权限？' + (enabled?'此权限允许创建和编辑所有比赛、提前看题、试评测及查看比赛提交源码。':''))) return;
+      await submitAction(button, adminError, async () => {
+        const res=await fetch('/api/admin/users/'+username+'/contest-role',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});
+        if(!res.ok) throw Error(await res.text() || '操作失败。');
         location.reload();
       });
     }
@@ -2017,6 +2030,24 @@ async function contestJudgeRoute(request,env,user,url) {
 }
 
 var worker_default={async fetch(request,env){const url=new URL(request.url);const{pathname}=url;if(pathname==="/math.css"){return new Response(style_generated_default,{headers:{"Content-Type":"text/css; charset=UTF-8","Cache-Control":"public, max-age=86400"}})}if(pathname==="/style.css"||pathname==="/pcb-chip-loop.mp4"||pathname==="/pcb-chip-poster.webp"){return env.ASSETS.fetch(request)}try{if(request.method==="POST"&&env.BLOG_READ_ONLY==="1"&&pathname!=="/api/preview"){return text3("\u7F51\u7AD9\u6682\u65F6\u5904\u4E8E\u53EA\u8BFB\u72B6\u6001\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002",503)}const origin=request.headers.get("Origin");if(request.method==="POST"&&(origin&&origin!==url.origin||request.headers.get("Sec-Fetch-Site")==="cross-site")){return text3("\u8BF7\u6C42\u6765\u6E90\u4E0D\u7B26\u3002",403)}const user=await getSessionUser(request,env);
+      // Only contest pages need the extra permission lookup for UI. The
+      // durable storage repeats authorization checks for every sensitive call.
+      if(user && !user.isRootAdmin && (pathname==="/contests" || pathname.startsWith("/contests/"))) {
+        user.contestAdmin=(await callContestStore(env,"role-status",{actor:identity(user)})).enabled;
+      }
+      const contestRoleMatch=/^\/api\/admin\/users\/([^/]+)\/contest-role$/.exec(pathname);
+      if(contestRoleMatch && request.method==="POST") {
+        if(!user) return text3("请先登录。",401);
+        if(!user.isRootAdmin) return text3("只有站主可以设置全站比赛管理员。",403);
+        const key=cleanUsername(decodeURIComponent(contestRoleMatch[1]));
+        const target=await getUser(env,key);
+        if(!target) return text3("账号不存在。",404);
+        if(isAdminUsername(env,target.username)) return text3("站主已拥有全部比赛权限。",403);
+        const {enabled}=await readJson(request,128);
+        if(typeof enabled!=="boolean") return text3("权限参数无效。",400);
+        const account=identity({key,createdAt:target.createdAt,username:target.username});
+        return json(await callContestStore(env,"role-set",{actor:identity(user),target:account,enabled}));
+      }
       const getProblem = async id => problems.find(entry=>entry.id===id) || (env.COMMUNITY_STORE && /^P[1-9][0-9]{3,10}$/.test(id) ? await studioStore(env,"bank-get",{id}) : null);
       const getCatalog = async () => [...problems,...(env.COMMUNITY_STORE ? await studioStore(env,"bank-list") : [])];
       const studio = await studioRoute(request,env,user,identity(user),{

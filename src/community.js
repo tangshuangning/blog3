@@ -90,7 +90,7 @@ function scope(account) {
 }
 
 export function identity(user) {
-  return user ? { id: scope(user), name: user.username, root: user.isRootAdmin === true, admin: user.role === 'admin' || user.isRootAdmin === true } : null;
+  return user ? { id: scope(user), name: user.username, root: user.isRootAdmin === true, contestAdmin: user.contestAdmin === true, admin: user.role === 'admin' || user.isRootAdmin === true } : null;
 }
 
 function requireMember(actor) {

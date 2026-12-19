@@ -1,4 +1,4 @@
-import { ContestError } from './contests.js';
+import { ContestError, contestActor } from './contests.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const UUID = /^[a-f0-9]{32}$/;
@@ -27,7 +27,7 @@ function contestAccess(store,slug,actor) {
   if (!slug) { if(!actor.root) fail('只有站主可以建立独立题库题目。',403); return null; }
   const c=store.row('SELECT * FROM contests WHERE slug=?',slug);
   if(!c) fail('比赛不存在。',404);
-  if(!actor.root && c.organizer!==actor.id && !store.row('SELECT 1 FROM contest_staff WHERE contest=? AND actor=?',slug,actor.id)) fail('只有本场比赛的指定管理可以操作。',403);
+  if(!actor.root && !actor.contestAdmin && c.organizer!==actor.id && !store.row('SELECT 1 FROM contest_staff WHERE contest=? AND actor=?',slug,actor.id)) fail('只有本场比赛的指定管理可以操作。',403);
   return c;
 }
 function getDraft(store,id,actor) {
@@ -76,14 +76,14 @@ export function storedStudio(store,action,args) {
     const row=store.row('SELECT problem FROM studio_bank WHERE seq=?',seq);
     return row?JSON.parse(row.problem):null;
   }
-  const actor=args.actor;
+  const actor=contestActor(store,args.actor);
   if(!actor) fail('请先登录。',401);
   if(action==='list') {
-    const contests=store.rows(`SELECT slug,title,starts,ends,published FROM contests c WHERE ?=1 OR organizer=? OR EXISTS (SELECT 1 FROM contest_staff s WHERE s.contest=c.slug AND s.actor=?) ORDER BY starts DESC`,Number(actor.root),actor.id,actor.id);
+    const contests=store.rows(`SELECT slug,title,starts,ends,published FROM contests c WHERE ?=1 OR organizer=? OR EXISTS (SELECT 1 FROM contest_staff s WHERE s.contest=c.slug AND s.actor=?) ORDER BY starts DESC`,Number(actor.root || actor.contestAdmin),actor.id,actor.id);
     const manage=args.contest||null;
     const selected=manage?contestAccess(store,manage,actor):null;
     const records=store.rows(`SELECT id,contest,rev,attached,published,updated,json_extract(data,'$.title') title FROM studio_drafts WHERE contest IS ? ORDER BY updated DESC LIMIT 200`,manage);
-    return {root:Boolean(actor.root),contests,tasks:selected?JSON.parse(selected.tasks).map(t=>({id:t.id,title:t.title,studioDraft:t.studioDraft})):[],drafts:manage||actor.root?records:[],canManage:actor.root||contests.length>0};
+    return {root:Boolean(actor.root),contests,tasks:selected?JSON.parse(selected.tasks).map(t=>({id:t.id,title:t.title,studioDraft:t.studioDraft})):[],drafts:manage||actor.root?records:[],canManage:actor.root||actor.contestAdmin||contests.length>0};
   }
   if(action==='task-get' || action==='task-save') {
     const c=contestAccess(store,args.contest,actor);
