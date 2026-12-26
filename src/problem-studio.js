@@ -4,7 +4,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;'
 const UUID = /^[a-f0-9]{32}$/;
 const FILE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\.(?:in|out|ans)$/i;
 const HASH = /^[a-f0-9]{64}$/;
-const LEVELS = ['入门','普及-','普及/提高-','普及+/提高','提高+/省选-','省选/NOI-','NOI/NOI+'];
+export const LEVELS = ['未评定','入门','普及-','普及/提高-','普及+/提高','提高+/省选-','省选/NOI-','NOI/NOI+'];
 const LABELS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const home = '/contest-management';
 const fail = (message,status=400) => { throw new ContestError(message,status); };
@@ -21,10 +21,14 @@ export const studioSchema = [
     seq INTEGER PRIMARY KEY AUTOINCREMENT, draft TEXT UNIQUE NOT NULL, problem TEXT NOT NULL,
     title TEXT NOT NULL, level TEXT NOT NULL
   )`,
+  "CREATE INDEX IF NOT EXISTS studio_bank_pid ON studio_bank(lower(json_extract(problem,'$.hydroPid')))",
+  'CREATE TABLE IF NOT EXISTS studio_bank_completed (contest TEXT PRIMARY KEY, imported INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS studio_base_ratings (id TEXT PRIMARY KEY, level TEXT NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS studio_contests_end ON contests(published,ends)',
 ];
 function contestAccess(store,slug,actor) {
   if (!actor) fail('请先登录。',401);
-  if (!slug) { if(!actor.root) fail('只有站主可以建立独立题库题目。',403); return null; }
+  if (!slug) { if(!actor.root && !actor.contestAdmin) fail('只有站主或全站比赛管理可以建立独立题库题目。',403); return null; }
   const c=store.row('SELECT * FROM contests WHERE slug=?',slug);
   if(!c) fail('比赛不存在。',404);
   if(!actor.root && !actor.contestAdmin && c.organizer!==actor.id && !store.row('SELECT 1 FROM contest_staff WHERE contest=? AND actor=?',slug,actor.id)) fail('只有本场比赛的指定管理可以操作。',403);
@@ -35,7 +39,7 @@ function getDraft(store,id,actor) {
   const row=store.row('SELECT * FROM studio_drafts WHERE id=?',id);
   if(!row) fail('题目不存在。',404);
   const contest=contestAccess(store,row.contest,actor);
-  return {...row,data:JSON.parse(row.data),prepared:row.prepared?JSON.parse(row.prepared):null,tested:row.tested?JSON.parse(row.tested):null,contestInfo:contest?{slug:contest.slug,title:contest.title,starts:contest.starts,ends:contest.ends,published:contest.published}:null};
+  return {...row,data:JSON.parse(row.data),prepared:row.prepared?JSON.parse(row.prepared):null,tested:row.tested?JSON.parse(row.tested):null,canRate:Boolean(actor.root),contestInfo:contest?{slug:contest.slug,title:contest.title,starts:contest.starts,ends:contest.ends,published:contest.published}:null};
 }
 function checkRevision(d,rev,mutable=true) {
   if(d.rev!==rev) fail('题目已被其他管理修改，请刷新后重试。',409);
@@ -66,11 +70,60 @@ function checkPrepared(d) {
   ready(d);
   if(!d.prepared||d.prepared.rev!==d.rev||d.tested?.rev!==d.rev||d.tested?.pid!==d.prepared.pid||d.tested?.score!==100) fail('请先同步此版本到 Hydro，并让标程获得 100 分。',409);
 }
+// Import only published, completed contests. The bank reads trigger this
+// once per contest; no recurring polling or external judge calls are needed.
+function bankId(seq) { return 'P'+(1001+seq); }
+function baseLevel(store) { return store.row('SELECT level FROM studio_base_ratings WHERE id=?','P1001')?.level || '入门'; }
+function existingBankId(store,pid) {
+  if(pid.toLowerCase()==='p1001')return 'P1001';
+  const row=store.row("SELECT seq FROM studio_bank WHERE lower(json_extract(problem,'$.hydroPid'))=lower(?) ORDER BY seq LIMIT 1",pid);
+  return row?bankId(row.seq):null;
+}
+function insertBank(store,key,problem) {
+  const existing=existingBankId(store,problem.hydroPid);
+  if(existing)return existing;
+  store.sql.exec('INSERT INTO studio_bank(draft,problem,title,level) VALUES(?,?,?,?)',key,'{}',problem.title,problem.level);
+  const seq=store.row('SELECT seq FROM studio_bank WHERE draft=?',key).seq, id=bankId(seq);
+  store.sql.exec('UPDATE studio_bank SET problem=? WHERE seq=?',JSON.stringify({...problem,id}),seq);
+  return id;
+}
+function synchronizeCompleted(store) {
+  const now=Date.now();
+  const completed=store.rows('SELECT slug,tasks FROM contests c WHERE published=1 AND ends<=? AND NOT EXISTS (SELECT 1 FROM studio_bank_completed b WHERE b.contest=c.slug) ORDER BY ends,slug',now);
+  for(const c of completed)store.ctx.storage.transactionSync(()=>{
+    let pending=false;
+    for(const task of JSON.parse(c.tasks)){
+      if(!task.hydroPid||!task.title)continue;
+      const draft=task.studioDraft?store.row('SELECT * FROM studio_drafts WHERE id=? AND contest=? AND attached=?',task.studioDraft,c.slug,task.id):null;
+      const data=draft&&JSON.parse(draft.prepared||'null')?.pid===task.hydroPid?JSON.parse(draft.data):null;
+      let id=existingBankId(store,task.hydroPid);
+      if(!id){
+        const seq=/^P[1-9][0-9]{3,10}$/.test(task.id)?Number(task.id.slice(1))-1001:0;
+        const source=seq>0?store.row('SELECT problem FROM studio_bank WHERE seq=?',seq):null;
+        const fallback=source?JSON.parse(source.problem):null;
+        const statement=task.statementOverride||data?.statement||fallback?.statement;
+        // Missing statements must never create unusable public problems.
+        if(!statement?.trim()){pending=true;continue;}
+        id=insertBank(store,data?draft.id:'contest:'+c.slug+':'+task.id,{
+          hydroPid:task.hydroPid,title:task.title,level:'未评定',
+          statement,samples:task.statementOverride||data?[]:fallback?.samples||[],
+          time:task.time||data?.time||fallback?.time||null,memory:task.memory||data?.memory||fallback?.memory||null,
+        });
+      }
+      if(data&&!draft.published)store.sql.exec('UPDATE studio_drafts SET published=?,updated=? WHERE id=?',id,now,draft.id);
+    }
+    if(!pending)store.sql.exec('INSERT OR IGNORE INTO studio_bank_completed(contest,imported) VALUES(?,?)',c.slug,now);
+  });
+}
 export function storedStudio(store,action,args) {
   if(action==='bank-list') {
-    return store.rows("SELECT seq,title,level,json_extract(problem,'$.hydroPid') hydroPid FROM studio_bank ORDER BY seq").map(r=>({id:'P'+(1001+r.seq),title:r.title,level:r.level,hydroPid:r.hydroPid}));
+    synchronizeCompleted(store);
+    const entries=store.rows("SELECT seq,title,level,json_extract(problem,'$.hydroPid') hydroPid FROM studio_bank ORDER BY seq").map(r=>({id:bankId(r.seq),title:r.title,level:r.level,hydroPid:r.hydroPid}));
+    return args.includeBase?[{id:'P1001',level:baseLevel(store)},...entries]:entries;
   }
   if(action==='bank-get') {
+    synchronizeCompleted(store);
+    if(args.id==='P1001'&&args.includeBase)return {level:baseLevel(store)};
     const seq=Number(String(args.id).slice(1))-1001;
     if(!/^P[1-9][0-9]{3,10}$/.test(args.id||'')||!Number.isSafeInteger(seq)||seq<1)return null;
     const row=store.row('SELECT problem FROM studio_bank WHERE seq=?',seq);
@@ -78,12 +131,28 @@ export function storedStudio(store,action,args) {
   }
   const actor=contestActor(store,args.actor);
   if(!actor) fail('请先登录。',401);
+  if(action==='bank-rate'){
+    if(!actor.root)fail('只有站主可以评定题目难度。',403);
+    if(!LEVELS.includes(args.level))fail('无效的难度。');
+    synchronizeCompleted(store);
+    if(args.id==='P1001'){
+      store.sql.exec('INSERT INTO studio_base_ratings(id,level) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET level=excluded.level',args.id,args.level);
+    }else{
+      if(!/^P[1-9][0-9]{3,10}$/.test(args.id||''))fail('题目不存在。',404);
+      const seq=Number(args.id.slice(1))-1001;
+      const row=store.row('SELECT problem FROM studio_bank WHERE seq=?',seq);
+      if(!row)fail('题目不存在。',404);
+      store.sql.exec('UPDATE studio_bank SET level=?,problem=? WHERE seq=?',args.level,JSON.stringify({...JSON.parse(row.problem),level:args.level}),seq);
+    }
+    return {level:args.level};
+  }
   if(action==='list') {
+    synchronizeCompleted(store);
     const contests=store.rows(`SELECT slug,title,starts,ends,published FROM contests c WHERE ?=1 OR organizer=? OR EXISTS (SELECT 1 FROM contest_staff s WHERE s.contest=c.slug AND s.actor=?) ORDER BY starts DESC`,Number(actor.root || actor.contestAdmin),actor.id,actor.id);
     const manage=args.contest||null;
     const selected=manage?contestAccess(store,manage,actor):null;
     const records=store.rows(`SELECT id,contest,rev,attached,published,updated,json_extract(data,'$.title') title FROM studio_drafts WHERE contest IS ? ORDER BY updated DESC LIMIT 200`,manage);
-    return {root:Boolean(actor.root),contests,tasks:selected?JSON.parse(selected.tasks).map(t=>({id:t.id,title:t.title,studioDraft:t.studioDraft})):[],drafts:manage||actor.root?records:[],canManage:actor.root||actor.contestAdmin||contests.length>0};
+    return {root:Boolean(actor.root),contests,tasks:selected?JSON.parse(selected.tasks).map(t=>({id:t.id,title:t.title,studioDraft:t.studioDraft})):[],drafts:manage||actor.contestAdmin?records:[],canCreateBank:Boolean(actor.contestAdmin),canManage:actor.root||actor.contestAdmin||contests.length>0};
   }
   if(action==='task-get' || action==='task-save') {
     const c=contestAccess(store,args.contest,actor);
@@ -106,11 +175,12 @@ export function storedStudio(store,action,args) {
     store.sql.exec('INSERT INTO studio_drafts(id,contest,owner,data,updated) VALUES(?,?,?,?,?)',id,c?.slug??null,actor.id,JSON.stringify(data),Date.now());
     return {id};
   }
+  if(action==='get'||action==='publish')synchronizeCompleted(store);
   const d=getDraft(store,args.id,actor);
   if(action==='get') return d;
   if(action==='save') {
     checkRevision(d,args.rev);
-    const data=normalize(args.data);
+    const data=normalize(actor.root?args.data:{...args.data,level:d.data.level});
     store.sql.exec('UPDATE studio_drafts SET data=?, rev=rev+1, prepared=NULL,tested=NULL,updated=? WHERE id=?',JSON.stringify(data),Date.now(),d.id);
     return {rev:d.rev+1};
   }
@@ -163,10 +233,7 @@ export function storedStudio(store,action,args) {
     checkPrepared(d);
     let id;
     store.ctx.storage.transactionSync(()=>{
-      store.sql.exec('INSERT INTO studio_bank(draft,problem,title,level) VALUES(?,?,?,?)',d.id,'{}',d.data.title,d.data.level);
-      const seq=store.row('SELECT seq FROM studio_bank WHERE draft=?',d.id).seq;
-      id='P'+(1001+seq);
-      store.sql.exec('UPDATE studio_bank SET problem=? WHERE seq=?',JSON.stringify(bankProblem(d,id)),seq);
+      id=insertBank(store,d.id,bankProblem(d,null));
       store.sql.exec('UPDATE studio_drafts SET published=?,updated=? WHERE id=?',id,Date.now(),d.id);
     });
     return {id};
@@ -217,6 +284,12 @@ export async function studioRoute(request,env,user,actor,tools) {
   if(!actor){if(request.method==='GET'&&path.startsWith(home))return tools.redirect('/login');fail('请先登录。',401);}
   const settings=tools.hydroSettings(env);
   const store=(action,args={})=>studioStore(env,action,{...args,actor});
+  if(path==='/api/studio/bank-rate'&&request.method==='POST'){
+    if(!actor.root)fail('只有站主可以评定题目难度。',403);
+    const data=await tools.readJson(request,2048);
+    await tools.enforceRate(request,env,'studio-rating',35,user);
+    return tools.json(await store('bank-rate',{id:data.id,level:data.level}));
+  }
   if(path===home&&request.method==='GET'){
     const slug=url.searchParams.get('contest')||null;
     const list=await store('list',{contest:slug});
@@ -348,13 +421,13 @@ const style=`<style>
 function safeJson(data){return JSON.stringify(data).replace(/</g,'\\u003c').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029');}
 function dashboard(list,slug){
   const contest=list.contests.find(c=>c.slug===slug);
-  const heading=contest?contest.title:'独立题目';
+  const heading=contest?contest.title:'主题库 · 独立题目';
   return style+`<section class="studio"><header class="studio-header"><div><h1>比赛管理</h1><p class="studio-note">管理赛题、测试数据及题库发布</p></div><a href="/contests">返回比赛</a></header>
     <div class="studio-grid"><aside class="studio-panel studio-menu"><h2>我的管理范围</h2>
       <a href="${home}" ${!slug?'aria-current="page"':''}>题目工作台</a>
       ${list.contests.map(c=>`<a href="${home}?contest=${esc(c.slug)}" ${slug===c.slug?'aria-current="page"':''}>${esc(c.title)}</a>`).join('')}
     </aside><div><section class="studio-panel"><div class="studio-toolbar"><h2>${esc(heading)}</h2>
-      ${slug||list.root?'<button id="studio-new">＋ 新建题目</button>':''}
+      ${slug||list.canCreateBank?'<button id="studio-new">＋ 新建题目</button>':''}
       ${contest?`<a href="/contests/${esc(slug)}/problems">比赛题目列表 ↗</a>`:''}</div>
       <p id="studio-dashboard-status" role="status"></p>
       ${list.drafts.length?`<div class="studio-scroll"><table class="studio-table"><thead><tr><th>题目名称</th><th>版本</th><th>状态</th><th>操作</th></tr></thead><tbody>${list.drafts.map(d=>`<tr><td><a href="${home}/${d.id}">${esc(d.title)}</a></td><td>${d.rev}</td><td>${d.published?'已发布 '+esc(d.published):d.attached?'已加入比赛 '+esc(d.attached):'草稿'}</td><td><a href="${home}/${d.id}">编辑 / 管理</a></td></tr>`).join('')}</tbody></table></div>`:'<p class="studio-note">暂无题目草稿。</p>'}
@@ -372,7 +445,7 @@ function editor(d){
     <section class="studio-panel">
       <div class="studio-fields">
         <label>题目名称<input id="st-title" maxlength="120" value="${esc(d.data.title)}" ${disabled}></label>
-        <label>难度<select id="st-level" ${disabled}>${LEVELS.map(l=>`<option ${l===d.data.level?'selected':''}>${esc(l)}</option>`).join('')}</select></label>
+        <label>难度（站主评定）<select id="st-level" ${frozen||!d.canRate?'disabled':''}>${LEVELS.map(l=>`<option ${l===d.data.level?'selected':''}>${esc(l)}</option>`).join('')}</select></label>
         <label>时间限制 (ms)<input id="st-time" type="number" min="50" max="30000" value="${d.data.time}" ${disabled}></label>
         <label>内存限制 (MiB)<input id="st-memory" type="number" min="16" max="1024" value="${d.data.memory}" ${disabled}></label>
       </div>
@@ -403,7 +476,7 @@ function editor(d){
         <h2>发布</h2><div class="studio-toolbar">
           ${d.contest&&!d.attached?`<button id="st-attach">加入本场比赛</button>`:d.attached?`<a href="/contests/${esc(d.contest)}/problems/${esc(d.attached)}">已加入比赛 · ${esc(d.attached)}</a>`:''}
           ${d.published?`<a href="/problems/${esc(d.published)}">已发布 · ${esc(d.published)}</a>`:'<button id="st-publish">发布到主题库</button>'}
-        </div><p class="studio-note">${d.contest?'比赛开始前可以加入赛题；比赛结束前禁止公开到主题库。':'发布后会分配新题号。'} 发布或加入比赛会锁定数据版本，以保护历史提交。</p>
+        </div><p class="studio-note">${d.contest?'比赛开始前可以加入赛题；公开比赛结束后，赛题将自动进入主题库。':'发布后会分配新题号。'} 发布或加入比赛会锁定数据版本，以保护历史提交。</p>
       </div>
       <div class="studio-status" id="st-status" role="status" hidden></div>
       <div class="studio-toolbar"><button id="st-save" ${disabled}>保存题目草稿</button><span id="st-dirty" class="studio-note"></span></div>
