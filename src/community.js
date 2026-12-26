@@ -65,6 +65,7 @@ const noticesSchema = [
 export function validInboxNotice(notice) {
   if (!notice || typeof notice.actor !== 'string' || typeof notice.title !== 'string' ||
       !Number.isSafeInteger(notice.at) || notice.at <= 0 || notice.at > NOTICE_CLOCK) return false;
+  if(notice.kind === 'registration') return typeof notice.registrationId === 'string' && /^[0-9a-f]{32}$/.test(notice.registrationId);
   return Number.isSafeInteger(notice.activityId) && notice.activityId > 0 ||
     typeof notice.slug === 'string' && notice.slug.length > 0;
 }
