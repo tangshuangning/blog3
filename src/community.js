@@ -744,18 +744,18 @@ function loginLine(action) {
   return `<div class="community-card community-empty"><a href="/login">登录</a>后可以${action}。</div>`;
 }
 
-function homeIntro() {
+function homeIntro(user) {
   return `<section class="community-home-intro" aria-labelledby="community-home-title">
     <div class="community-home-copy">
       <h1 id="community-home-title">野蛮生长</h1>
       <p>算法题解、竞赛笔记与日常动态。</p>
       <nav class="community-home-links" aria-label="首页常用入口">
-        <a href="/problems">浏览题库</a>
+        ${user?'<a href="/problems">浏览题库</a>':''}
         <a href="/discuss">进入讨论区</a>
       </nav>
     </div>
     <div class="community-home-shortcuts">
-      <a href="/problems/P1001"><span>P1001</span><strong>A+B Problem</strong><span aria-hidden="true">↗</span></a>
+      ${user?'<a href="/problems/P1001"><span>P1001</span><strong>A+B Problem</strong><span aria-hidden="true">↗</span></a>':''}
       <a href="/discuss?board=announcements"><strong>站务公告</strong><span aria-hidden="true">↗</span></a>
     </div>
   </section>`;
@@ -800,7 +800,7 @@ async function renderFeed(env, user, actor, url, page, tools) {
     actor ? `<section class="community-card benben-card">${writeForm('/benben', '发布犇犇', '说点什么', MAX_ACTIVITY_BODY, true)}</section>` : loginLine('发布犇犇'),
     data.rows.length ? data.rows.map(row => feedCard(row, accounts, tools, actor, markdown)).join('') : `<div class="community-card community-empty">${empty}</div>`,
     pageLinks(path, page, data.more),
-  ].join(''), aside, true, homeIntro() + homepagePins(pins, accounts, tools));
+  ].join(''), aside, true, homeIntro(user) + homepagePins(pins, accounts, tools));
 }
 
 function renderReplies(rows, accounts, tools, markdown, actor) {
