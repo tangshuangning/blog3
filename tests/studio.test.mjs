@@ -96,13 +96,20 @@ for(const url of ['https://site/contest-management','https://site/contest-manage
 assert.equal((await studioRoute(new Request('https://site/contest-management'),env,null,null,tools)).status,302);
 await assert.rejects(studioRoute(new Request('https://site/api/studio/'+d.id+'/files'),env,{username:'user'},normal,tools), e=>e.status===403);
 console.log('PASS: contest draft, ACL, stale version, scoring, import gate, attachment, embargo, publication, public whitelist, HTML scripts and direct API access.');
-// Real Worker integration: old and new public problems use the same render path.
+// Real Worker integration: old and new problems use the same authenticated render path.
 const {default:worker}=await import('../src/index.js');
-env.POSTS={get:async()=>null};
+const testAccount={username:'Tester',createdAt:'2026',role:'user'};
+const token=crypto.randomUUID();
+env.POSTS={get:async key=>key==='session:'+token?{username:'Tester',key:'Tester',userCreated:'2026'}:key==='user:Tester'?testAccount:null};
+const signedIn=path=>new Request('https://site'+path,{headers:{Cookie:'session='+token}});
 for (const [path,expected] of [['/problems','P1002'],['/problems/P1002','1000 ms / 256 MiB'],['/problems/P1001','A+B Problem']]) {
-  const r=await worker.fetch(new Request('https://site'+path),env);
+  const guest=await worker.fetch(new Request('https://site'+path),env);
+  assert.equal(guest.status,302,path);
+  assert.equal(guest.headers.get('Location'),'/login?next='+encodeURIComponent(path));
+  assert.equal(await guest.text(),'');
+  const r=await worker.fetch(signedIn(path),env);
   assert.equal(r.status,200,path);assert.ok((await r.text()).includes(expected),path);
 }
-assert.equal((await worker.fetch(new Request('https://site/problems/P1999'),env)).status,404);
+assert.equal((await worker.fetch(signedIn('/problems/P1999'),env)).status,404);
 assert.equal((await worker.fetch(new Request('https://site/api/problems/P1002/submissions',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}),env)).status,401);
 console.log('PASS: real Worker routes, original A+B preserved, new published problem displayed and anonymous submission rejected.');

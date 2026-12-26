@@ -48,6 +48,36 @@ const login=body=>fetchAs('/api/auth/login',null,body);
 const ok=async(res,expected=200)=>{assert.equal(res.status,expected,await res.clone().text());return res;};
 
 const loginPage=await(await ok(await fetchAs('/login',null))).text();
+// Guest restriction covers UI, direct pages, deep links, methods and expired sessions.
+const guestHome=await (await ok(await fetchAs('/',null))).text();
+const memberHome=await (await ok(await fetchAs('/','Regular'))).text();
+for(const href of ['/problems','/contests','/records','/problems/P1001']){
+  assert.ok(!guestHome.includes('href="'+href+'"'),href);
+  assert.ok(memberHome.includes('href="'+href+'"'),href);
+}
+for(const path of ['/problems','/problems/','/problems/P1001','/problems/P1001/records','/contests','/contests/','/contests/sample','/contests/sample/problems','/contests/sample/problems/A','/contests/sample/rank','/contests/sample/audit?problem=A','/records','/records/abcdef','/contest-management']){
+  const result=await fetchAs(path,null);
+  assert.equal(result.status,302,path);
+  assert.equal(result.headers.get('Location'),'/login?next='+encodeURIComponent(path),path);
+  assert.equal(result.headers.get('Cache-Control'),'private, no-store');
+  assert.equal(await result.text(),'');
+  assert.equal((await fetchAs(path,null,undefined,'HEAD')).status,302);
+  assert.equal((await fetchAs(path,null,undefined,'GET',{Cookie:'session=expired'})).status,302);
+}
+for(const path of ['/api/problems/P1001/submissions','/api/contests/sample/problems/A/submissions','/api/studio/bank-rate','/api/records']){
+  assert.equal((await fetchAs(path,null)).status,401,path);
+  assert.equal((await fetchAs(path,null,{})).status,401,path);
+}
+assert.equal((await fetchAs('/contests/sample/join',null,{})).status,401);
+for(const path of ['/problems','/problems/P1001','/contests','/records']){
+  assert.equal((await fetchAs(path,'Regular')).status,200,path);
+}
+const returnPath='/contests/sample/rank?page=2';
+assert.match(await (await ok(await fetchAs('/login?next='+encodeURIComponent(returnPath),null))).text(),/location.href="\/contests\/sample\/rank\?page=2"/);
+assert.equal((await fetchAs('/login?next='+encodeURIComponent(returnPath),'Regular')).headers.get('Location'),returnPath);
+for(const bad of ['//evil.example','/\\evil.example','https://evil.example','/contests/../evil','/api/contests']){
+  assert.equal((await fetchAs('/login?next='+encodeURIComponent(bad),'Regular')).headers.get('Location'),'/');
+}
 assert.match(loginPage,/开放注册已关闭/);
 assert.match(loginPage,/href="\/registration-request"/);
 assert.doesNotMatch(loginPage,/setMode\('register'\)|\/api\/auth\/register/);
