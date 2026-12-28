@@ -2069,10 +2069,13 @@ var worker_default={async fetch(request,env){const url=new URL(request.url);cons
       });
       if(registration)return registration;
 
-      // Resolve the management menu on authenticated page loads. Sensitive
-      // actions still repeat authorization checks inside durable storage.
-      if(user && !user.isRootAdmin && (request.method==="GET" && !pathname.startsWith("/api/") && env.COMMUNITY_STORE)) {
-        user.contestAdmin=(await callContestStore(env,"role-status",{actor:identity(user)}).catch(()=>({enabled:false}))).enabled;
+      // Resolve the global role for BOTH the editor and its native form POST.
+      // Durable storage still rechecks the live grant at the time of each write.
+      const contestWrite=request.method==="POST"&&/^\/contests\/(?:new|[a-z0-9-]+\/edit)\/?$/.test(pathname);
+      if(user && !user.isRootAdmin && env.COMMUNITY_STORE &&
+          (contestWrite||(request.method==="GET"&&!pathname.startsWith("/api/")))) {
+        const role=callContestStore(env,"role-status",{actor:identity(user)});
+        user.contestAdmin=(await (contestWrite?role:role.catch(()=>({enabled:false})))).enabled;
       }
       const contestRoleMatch=/^\/api\/admin\/users\/([^/]+)\/contest-role$/.exec(pathname);
       if(contestRoleMatch && request.method==="POST") {
