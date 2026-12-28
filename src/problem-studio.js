@@ -165,7 +165,7 @@ export function storedStudio(store,action,args) {
     task.title=args.title.trim();task.statementOverride=args.statement;
     const serialized=JSON.stringify(tasks);
     if(bytes.encode(serialized).byteLength>1500000)fail('比赛题面总长度超限。',413);
-    store.sql.exec('UPDATE contests SET tasks=?,updated=? WHERE slug=?',serialized,Date.now(),c.slug);
+    store.sql.exec('UPDATE contests SET tasks=?,updated=? WHERE slug=?',serialized,Math.max(Date.now(),c.updated+1),c.slug);
     return {};
   }
   if(action==='create') {
@@ -218,7 +218,7 @@ export function storedStudio(store,action,args) {
     const task={id,hydroPid:d.prepared.pid,title:d.data.title,statementOverride:d.data.statement,time:d.data.time,memory:d.data.memory,studioDraft:d.id};
     if(bytes.encode(JSON.stringify([...tasks,task])).byteLength>1500000)fail('比赛题面总长度超限。',413);
     store.ctx.storage.transactionSync(()=>{
-      store.sql.exec('UPDATE contests SET tasks=?,updated=? WHERE slug=?',JSON.stringify([...tasks,task]),Date.now(),contest.slug);
+      store.sql.exec('UPDATE contests SET tasks=?,updated=? WHERE slug=?',JSON.stringify([...tasks,task]),Math.max(Date.now(),contest.updated+1),contest.slug);
       store.sql.exec('UPDATE studio_drafts SET attached=?,updated=? WHERE id=?',id,Date.now(),d.id);
     });
     return {task:id};

@@ -124,7 +124,7 @@ function editContest(store, args) {
       args.actor.grantor;
     delete data.staff;
   }
-  if (!slugFormat.test(data.slug) || !data.title || data.title.length > 100 || !data.organizer || !Array.isArray(data.tasks)) {
+  if (!slugFormat.test(data.slug) || data.slug==='new' || !data.title || data.title.length > 100 || !data.organizer || !Array.isArray(data.tasks)) {
     throw new ContestError('比赛名称、编号或组织者无效。');
   }
   if (!Number.isSafeInteger(data.starts) || !Number.isSafeInteger(data.ends) || data.starts >= data.ends) {
@@ -140,9 +140,12 @@ function editContest(store, args) {
   if (Boolean(previous) !== Boolean(args.edit)) throw new ContestError(previous ? '这个比赛编号已存在。' : '比赛不存在。', previous ? 409 : 404);
   if (previous) {
     const old = JSON.parse(previous.tasks);
+    // Preserve the judge configuration and studio linkage when editing the
+    // title/statement or renumbering a task before the competition starts.
     data.tasks = data.tasks.map(task => {
-      const prior = old.find(p=>p.studioDraft && p.id===task.id && p.hydroPid===task.hydroPid);
-      return prior ? {...task,studioDraft:prior.studioDraft,time:prior.time,memory:prior.memory} : task;
+      const prior = old.find(p=>p.hydroPid===task.hydroPid);
+      return prior ? {...task,...(prior.studioDraft?{studioDraft:prior.studioDraft}:{}),
+        ...(prior.time!=null?{time:prior.time}:{}),...(prior.memory!=null?{memory:prior.memory}:{})} : task;
     });
   }
   const taskList = JSON.stringify(data.tasks);
@@ -153,11 +156,15 @@ function editContest(store, args) {
   if (previous?.published && now >= previous.starts) {
     if (!data.published) throw new ContestError('已开始的比赛不能撤回为草稿。', 409);
     const before = JSON.parse(previous.tasks);
+    // Existing imported schedules can contain seconds. The datetime-local
+    // fields display minutes, so retain their original values if unchanged.
+    if(localInput(previous.starts)===localInput(data.starts))data.starts=previous.starts;
+    if(localInput(previous.ends)===localInput(data.ends))data.ends=previous.ends;
     const sameSchedule = previous.starts === data.starts && previous.ends === data.ends;
     if (sameSchedule && noipExtension(previous, before, data.tasks, now)) {
       const combined = JSON.stringify([...before, ...data.tasks.slice(before.length)]);
       store.sql.exec('UPDATE contests SET description=?, tasks=?, updated=? WHERE slug=?',
-        data.description, combined, now, data.slug);
+        data.description, combined, Math.max(now,previous.updated+1), data.slug);
       return {};
     }
     const beforeIds = before.map(task => [task.id, task.hydroPid]);
@@ -172,7 +179,18 @@ function editContest(store, args) {
     title=excluded.title,description=excluded.description,tasks=excluded.tasks,organizer=excluded.organizer,
     organizer_name=excluded.organizer_name,starts=excluded.starts,ends=excluded.ends,published=excluded.published,updated=excluded.updated`,
     data.slug, data.title, data.description, taskList, data.organizer.id, data.organizer.name,
-      data.starts, data.ends, Number(data.published), Date.now());
+      data.starts, data.ends, Number(data.published), Math.max(Date.now(),(previous?.updated??0)+1));
+    if(previous){
+      // Reconcile attached drafts when an authorized editor removes or
+      // renumbers tasks before the contest starts. Do not leave stale locks.
+      for(const old of JSON.parse(previous.tasks)){
+        if(!old.studioDraft)continue;
+        const current=data.tasks.find(task=>task.studioDraft===old.studioDraft);
+        if(current?.id===old.id)continue;
+        store.sql.exec('UPDATE studio_drafts SET attached=?,updated=? WHERE id=? AND contest=? AND attached=?',
+          current?.id??null,Date.now(),old.studioDraft,data.slug,old.id);
+      }
+    }
     if (data.staff) {
       store.sql.exec('DELETE FROM contest_staff WHERE contest=?', data.slug);
       for (const member of data.staff) {
@@ -365,8 +383,7 @@ function titleBlock(title, actions = '') {
 }
 function tabs(contest, active, actor) {
   const base = path(contest.slug);
-  const items = [['home',base,'比赛主页']];
-  if (contest.canReadTasks) items.push(['problems',base+'/problems','题目列表'],['rank',base+'/rank','排行榜']);
+  const items = [['home',base,'比赛主页'],['problems',base+'/problems','题目列表'],['rank',base+'/rank','排行榜']];
   if (allContests(actor)) items.push(['edit',base+'/edit','编辑比赛']);
   if (contest.management) items.push(['manage','/contest-management?contest='+contest.slug,'比赛管理']);
   return `<nav class="community-tabs" aria-label="比赛导航">${items.map(([section,href,text]) =>
@@ -405,7 +422,7 @@ async function editPage(contest, user, tools, actor) {
     <form method="post" action="${base}${contest ? '/edit' : ''}" id="contest-editor" class="community-compose">
       <section class="community-card community-compose">
         ${contest ? `<input type="hidden" name="expectedUpdated" value="${contest.updated}">` : ""}
-        <label>比赛编号<input name="slug" required maxlength="40" pattern="[a-z0-9][a-z0-9-]{0,39}" ${contest ? 'readonly' : ''} value="${esc(contest?.slug)}"></label>
+        <label>比赛编号<input name="slug" required maxlength="40" pattern="[a-z0-9][a-z0-9\\-]{0,39}" ${contest ? 'readonly' : ''} value="${esc(contest?.slug)}"></label>
         <label>比赛名称<input name="title" required maxlength="100" value="${esc(contest?.title)}"></label>
         ${actor.root?`<label>组织者用户名<input name="organizer" required maxlength="20" value="${esc(contest?.organizer_name || user.username)}"></label>
         <label>其他比赛管理用户名<input name="staff" maxlength="300" value="${esc(contest?.staff.map(member => member.name).join('、'))}"
@@ -506,7 +523,9 @@ async function editPage(contest, user, tools, actor) {
 
 async function readContestEdit(request, user, actor, slug, tools) {
   contestAdminOnly(actor);
-  const form = await tools.readForm(request,3_000_000);
+  // URL-encoded Chinese/Unicode statements can be up to three times larger
+  // than their stored UTF-8 size; the durable write still enforces 1.5 MB.
+  const form = await tools.readForm(request,5_000_000);
   const organizer = actor.root?await tools.targetAccount(form.get('organizer')?.trim() || user.username):{id:actor.id,name:actor.name};
   let staff;
   if (actor.root && form.has('staff')) {
@@ -521,19 +540,23 @@ async function readContestEdit(request, user, actor, slug, tools) {
   if (ids.length > contestTaskLimit || [pids,titles,statements].some(values=>values.length!==ids.length)) {
     throw new ContestError(`题目列表格式无效，最多 ${contestTaskLimit} 道题。`);
   }
-  const tasks = await Promise.all(ids.map(async (value,index) => {
+  // The bank metadata is sufficient to validate references. Fetch it once,
+  // not once per task (up to 52 Worker subrequests).
+  const needsCatalog=ids.some((_,i)=>!pids[i].trim()||!titles[i].trim()||!statements[i].trim());
+  const catalogById=new Map(needsCatalog?(await tools.catalog()).map(problem=>[problem.id,problem]):[]);
+  const tasks = ids.map((value,index) => {
     const rawId = value.trim();
     const id = /^[a-z]$/.test(rawId) ? rawId : rawId.toUpperCase();
-    const catalog = await tools.problem(id);
+    const catalog = catalogById.get(id);
     const hydroPid = pids[index].trim() || catalog?.hydroPid;
     const title = titles[index].trim() || catalog?.title;
     const statementOverride = statements[index].trim();
     if (!idFormat.test(id) || !hydroFormat.test(hydroPid || '') || !title || title.length>120 ||
-        (!statementOverride && !catalog?.statement) || statementOverride.length>50000) {
+        (!statementOverride && (!catalog?.hydroPid || hydroPid!==catalog.hydroPid)) || statementOverride.length>50000) {
       throw new ContestError('请检查题目 ' + (id || index+1) + ' 的 Hydro 题号、标题和题面。');
     }
     return { id,hydroPid,title,statementOverride };
-  }));
+  });
   const description = form.get('description') || '';
   if (description.length>20000) throw new ContestError('比赛介绍过长。');
   const data = { slug:slug || (form.get('slug')||'').trim(),title:(form.get('title')||'').trim(),organizer,staff,tasks,description,
@@ -594,7 +617,7 @@ export async function contestPage(request,user,actor,tools) {
   if (route === '/contests') {
     if (request.method!=='GET') throw new ContestError('不支持此操作。',405);
     const { rows, more } = await tools.store('list',{actor,page});
-    return tools.page(user,'比赛',titleBlock('比赛', (actor ? '<a class="community-button community-button-quiet" href="/contest-management">比赛管理</a> ' : '') + (allContests(actor) ? '<a class="community-button" href="/contests/new">新建比赛</a>' : ''))+
+    return tools.page(user,'比赛',titleBlock('比赛', (allContests(actor) ? '<a class="community-button community-button-quiet" href="/contest-management">比赛管理</a> ' : '') + (allContests(actor) ? '<a class="community-button" href="/contests/new">新建比赛</a>' : ''))+
       `<section class="community-card community-topic-list">${rows.map(contest=>`<article class="community-topic"><div>
       <a class="community-topic-title" href="${path(contest.slug)}">${esc(contest.title)}</a>
       <div class="community-byline">${esc(contest.organizer_name)} · ${displayDate(contest.starts)}</div></div>
@@ -636,20 +659,19 @@ export async function contestPage(request,user,actor,tools) {
         <p>组织者 ${memberLink(contest.organizer_name)}</p>
         <p>北京时间 ${displayDate(contest.starts)} 至 ${displayDate(contest.ends)}</p>
         <p>排行榜按各题最高分求和，同分并列。</p>
-        ${contest.canReadTasks ? '' : '<p>赛题和排行榜将在比赛开始后开放。</p>'}
         <section class="prose">${description}</section></div>`,true);
   }
   const head = titleBlock(contest.title,'<a href="/contests">全部比赛</a>');
   if (section==='problems') {
-    if (!contest.canReadTasks) throw new ContestError('比赛尚未开始，只有本场比赛管理可以查看赛题。',403);
     return tools.page(user,'比赛题目',head+tabs(contest,'problems',actor)+`
-      <section class="community-card community-topic-list">${contest.tasks.map((task,index)=>
-        `<article class="community-topic"><a class="community-topic-title" href="${base}/problems/${task.id}">${contestLabels[index]}. ${esc(task.title)}</a></article>`).join('')}</section>`);
+      <section class="community-card community-topic-list">${contest.canReadTasks ? contest.tasks.map((task,index)=>
+        `<article class="community-topic"><a class="community-topic-title" href="${base}/problems/${task.id}">${contestLabels[index]}. ${esc(task.title)}</a></article>`).join('') :
+        '<p>比赛开始后可查看题目。</p>'}</section>`);
   }
   if (section==='rank') {
-    if (!contest.canReadTasks) throw new ContestError('比赛开始后开放排行榜。',403);
-    const result = await tools.store('rank',{slug,actor,page});
-    return tools.page(user,'排行榜',head+tabs(contest,'rank',actor)+rankTable(result,contest)+paged(base+'/rank',page,result.more));
+    const result = contest.canReadTasks ? await tools.store('rank',{slug,actor,page}) : null;
+    return tools.page(user,'排行榜',head+tabs(contest,'rank',actor)+(result ? rankTable(result,contest)+paged(base+'/rank',page,result.more) :
+      '<div class="community-card">比赛开始后开放排行榜。</div>'));
   }
   if (section==='audit') {
     const problem = url.searchParams.get('problem') || '';
